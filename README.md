@@ -1,5 +1,7 @@
 # erp-data-quality-scorecard
 
+[![ci](https://github.com/andrew-myers-collab/erp-data-quality-scorecard/actions/workflows/ci.yml/badge.svg)](https://github.com/andrew-myers-collab/erp-data-quality-scorecard/actions/workflows/ci.yml)
+
 ERP master and transaction data decay through duplicates, orphan rows, invalid codes, and empty fields, and nobody can say how bad it is. This tool profiles a SQLite database against a JSON rule file. It computes a weighted score from 0 to 100 per check, table, and dimension. It writes one self-contained HTML report and one JSON file. It uses Python 3 and the standard library only.
 
 ## Quick start
