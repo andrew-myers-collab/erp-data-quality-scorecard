@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+demo_out/
+report.html
+scorecard.json
+*.db
+.venv/
