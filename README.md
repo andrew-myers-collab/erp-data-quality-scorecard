@@ -117,3 +117,7 @@ The tool never writes to the database. It opens it with SQLite read-only URI mod
 - Dates must be `YYYY-MM-DD`. DQ012 also accepts a time after the date.
 
 All data is synthetic.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
