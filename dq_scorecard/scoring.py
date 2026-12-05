@@ -3,7 +3,7 @@ import json
 import re
 from fractions import Fraction
 
-from .engine import RULES, RuleError
+from .engine import ALL_RULES, RuleError
 
 GRADES = [(95, "A"), (85, "B"), (70, "C"), (50, "D")]
 
@@ -39,7 +39,7 @@ def build(checks, as_of):
     ordered = sorted(checks, key=lambda c: (-impact(c), c["key"]))
     dims, tables = {}, {}
     for c in ordered:
-        dims.setdefault(RULES[c["rule"]][1], []).append(c)
+        dims.setdefault(ALL_RULES[c["rule"]][1], []).append(c)
         tables.setdefault(c["table"], []).append(c)
     overall = round1(weighted(checks))
     return {

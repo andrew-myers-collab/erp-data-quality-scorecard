@@ -7,14 +7,16 @@ from datetime import date
 from fractions import Fraction
 from pathlib import Path
 
-from . import report, sample, scoring
-from .engine import RULES, Profiler, RuleError, connect_ro, parse_date
+from . import csv_input, report, sample, scoring, suggest
+from .engine import ALL_RULES, RULES, Profiler, RuleError, connect_ro, parse_date
 
 TOP = 5
 
 
-def profile(db, rules_path, as_of=None, max_null_rate="0.20"):
-    """Return the scorecard dict for a database and a rule file."""
+def profile(db, rules_path, as_of=None, max_null_rate="0.20", csv_dir=None):
+    """Return the scorecard dict for a database (or a CSV folder) and a rule file."""
+    if (db is None) == (csv_dir is None):
+        raise RuleError("give exactly one of --db and --csv-dir")
     try:
         rules = json.loads(Path(rules_path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
@@ -31,7 +33,7 @@ def profile(db, rules_path, as_of=None, max_null_rate="0.20"):
         raise RuleError(f"bad --max-null-rate: {max_null_rate}")
     if not 0 <= max_null <= 1:
         raise RuleError("--max-null-rate must be between 0 and 1")
-    conn = connect_ro(db)
+    conn = connect_ro(db) if csv_dir is None else csv_input.load(csv_dir)
     try:
         checks = Profiler(conn, rules, day, max_null).run()
     except (TypeError, AttributeError, KeyError) as e:
@@ -57,7 +59,7 @@ def write_outputs(card, html_path, json_path):
 
 
 def cmd_profile(a):
-    card = profile(a.db, a.rules, a.as_of, a.max_null_rate)
+    card = profile(a.db, a.rules, a.as_of, a.max_null_rate, a.csv_dir)
     write_outputs(card, a.out, a.json)
     print(summary(card))
     print(f"HTML report: {a.out}\nJSON file: {a.json}")
@@ -78,9 +80,20 @@ def cmd_generate(a):
     return 0
 
 
-def cmd_list(_):
+def cmd_suggest(a):
+    rules = suggest.suggest(a.db)
+    print("DRAFT: review every rule before use", file=sys.stderr)
+    text = suggest.to_text(rules)
+    if a.out:
+        Path(a.out).write_text(text, encoding="utf-8", newline="\n")
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+def cmd_list(a):
     print(f"{'ID':<7}{'Name':<32}{'Dimension':<14}Weight")
-    for rid, (name, dim, weight) in RULES.items():
+    for rid, (name, dim, weight) in (ALL_RULES if a.all else RULES).items():
         print(f"{rid:<7}{name:<32}{dim:<14}{weight}")
     print("Note: DQ001 optional columns use weight 1.")
     return 0
@@ -109,9 +122,16 @@ def parser():
     g.add_argument("--out", required=True)
     g.add_argument("--seed", type=int, default=7)
     g.set_defaults(func=cmd_generate)
-    sub.add_parser("list-rules", help="print the rule catalog").set_defaults(func=cmd_list)
+    ls = sub.add_parser("list-rules", help="print the rule catalog")
+    ls.add_argument("--all", action="store_true", help="include rules that need a new rule-file key")
+    ls.set_defaults(func=cmd_list)
+    sg = sub.add_parser("suggest-rules", help="draft a rule file from a database")
+    sg.add_argument("--db", required=True)
+    sg.add_argument("--out")
+    sg.set_defaults(func=cmd_suggest)
     r = sub.add_parser("profile", help="score a database")
-    r.add_argument("--db", required=True)
+    r.add_argument("--db")
+    r.add_argument("--csv-dir")
     r.add_argument("--rules", required=True)
     r.add_argument("--as-of")
     r.add_argument("--max-null-rate", default="0.20")
