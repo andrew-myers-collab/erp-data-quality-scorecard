@@ -1,9 +1,9 @@
-"""Run the 12 data quality checks on a SQLite database."""
+"""Run the data quality checks on a SQLite database."""
 import math
 import re
 import sqlite3
 from collections import Counter
-from datetime import date
+from datetime import date, datetime
 from fractions import Fraction
 from pathlib import Path
 
@@ -22,6 +22,13 @@ RULES = {
     "DQ011": ("Mixed storage types", "Validity", 2),
     "DQ012": ("Stale table", "Timeliness", 1),
 }
+# Rules for new rule-file keys. Plain list-rules shows only RULES.
+EXTRA_RULES = {
+    "DQ013": ("Similar key", "Uniqueness", 1),
+}
+ALL_RULES = {**RULES, **EXTRA_RULES}
+ISO = "%Y-%m-%d"
+MAX_BLOCK = 2000
 OPTIONAL_WEIGHT = 1
 PLACEHOLDERS = {"N/A", "NA", "NULL", "NONE", "TBD", "UNKNOWN", "-", "?"}
 STOP_TOKENS = {"inc", "incorporated", "llc", "ltd", "limited", "corp",
@@ -49,6 +56,55 @@ def parse_date(value):
         return date.fromisoformat(value)
     except ValueError:
         return None
+
+
+def parse_with(value, formats):
+    """Return a date from the first matching format, else None."""
+    if not isinstance(value, str):
+        return None
+    for fmt in formats:
+        if fmt == ISO:
+            d = parse_date(value)
+        else:
+            try:
+                d = datetime.strptime(value, fmt).date()
+            except ValueError:
+                d = None
+        if d:
+            return d
+    return None
+
+
+def check_formats(formats):
+    """Return the date_formats list or raise RuleError for a bad one."""
+    if not isinstance(formats, list) or not formats:
+        raise RuleError("date_formats must be a non-empty list of strings")
+    ref = date(2026, 12, 25)  # month and day differ, so a round trip proves the format
+    for fmt in formats:
+        try:
+            ok = isinstance(fmt, str) and datetime.strptime(ref.strftime(fmt), fmt).date() == ref
+        except ValueError:
+            ok = False
+        if not ok:
+            raise RuleError(f"bad date format (needs year, month, day): {fmt!r}")
+    return formats
+
+
+def levenshtein(a, b, limit=None):
+    """Return the edit distance. With a limit, return limit + 1 once it is passed."""
+    if a == b:
+        return 0
+    if limit is not None and abs(len(a) - len(b)) > limit:
+        return limit + 1
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        if limit is not None and min(cur) > limit:
+            return limit + 1
+        prev = cur
+    return prev[-1]
 
 
 def normalize(value):
@@ -92,6 +148,7 @@ class Profiler:
         for t in names:
             self.cols[t] = {r[0] for r in conn.execute(
                 "SELECT name FROM pragma_table_info(?)", (t,))}
+        self.formats = check_formats(rules.get("date_formats", [ISO]))
         self.weights = {}
         for k, w in (rules.get("weights") or {}).items():
             if isinstance(w, bool) or not isinstance(w, int) or w <= 0:
@@ -126,7 +183,7 @@ class Profiler:
         return self.conn.execute(sql).fetchall()
 
     def weight(self, rule, default=None):
-        return self.weights.get(rule, RULES[rule][2] if default is None else default)
+        return self.weights.get(rule, ALL_RULES[rule][2] if default is None else default)
 
     def add(self, rule, key, table, weight, rows, bad_ids):
         if rows == 0:
@@ -161,6 +218,8 @@ class Profiler:
             self.placeholder(t, c)
         if cfg.get("duplicate_key"):
             self.duplicates(t, cfg["duplicate_key"])
+        if cfg.get("similar_key"):
+            self.similar(t, cfg["similar_key"])
         for c, codes in cfg.get("codes", {}).items():
             self.codes(t, c, codes)
         for c, pattern in cfg.get("formats", {}).items():
@@ -209,6 +268,42 @@ class Profiler:
         self.add("DQ003", f"DQ003:{name}", t, self.weight("DQ003"), total, bad3)
         self.add("DQ004", f"DQ004:{name}", t, self.weight("DQ004"), total, bad4)
 
+    # DQ013
+    def similar(self, t, cfg):
+        cols = cfg.get("columns") if isinstance(cfg, dict) else None
+        limit = cfg.get("max_distance") if isinstance(cfg, dict) else None
+        if (not isinstance(cols, list) or not cols
+                or isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
+            raise RuleError(f"similar_key for {t} needs 'columns' and an integer max_distance of 1 or more")
+        rows = [r for r in self.fetch(t, cols) if None not in r[1:]]
+        blocks = {}
+        for r in rows:
+            key = " ".join(normalize(v) for v in r[1:])
+            blocks.setdefault(key[:3], []).append((key, r[0]))
+        parent = {}
+
+        def find(x):
+            while parent.setdefault(x, x) != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        for prefix, members in sorted(blocks.items()):
+            if len(members) > MAX_BLOCK:
+                raise RuleError(f"similar_key block {prefix!r} in {t} has {len(members)} rows "
+                                f"(limit {MAX_BLOCK}); use a more selective key")
+            for i, (ka, ia) in enumerate(members):
+                for kb, ib in members[i + 1:]:
+                    if ka != kb and levenshtein(ka, kb, limit) <= limit:
+                        parent[find(ia)] = find(ib)
+        clusters = {}
+        for _key, i in (m for ms in blocks.values() for m in ms):
+            if i in parent:
+                clusters.setdefault(find(i), []).append(i)
+        bad = [i for ids in clusters.values() for i in sorted(ids, key=_sort_key)[1:]]
+        name = f"{t}.{'+'.join(cols)}"
+        self.add("DQ013", f"DQ013:{name}", t, self.weight("DQ013"), len(rows), bad)
+
     # DQ005 and DQ006
     def split_ref(self, ref):
         parts = ref.split(".", 1) if isinstance(ref, str) else []
@@ -247,7 +342,7 @@ class Profiler:
     # DQ008
     def format(self, t, c, pattern):
         if pattern == "@date":
-            ok = lambda v: parse_date(str(v)) is not None
+            ok = lambda v: parse_with(str(v), self.formats) is not None
         else:
             try:
                 rx = re.compile(pattern)
@@ -273,7 +368,7 @@ class Profiler:
     # DQ010
     def run_date_order(self, d):
         t, a, b = d.get("table"), d.get("first"), d.get("second")
-        pairs = [(r[0], parse_date(r[1]), parse_date(r[2])) for r in self.fetch(t, [a, b])]
+        pairs = [(r[0], parse_with(r[1], self.formats), parse_with(r[2], self.formats)) for r in self.fetch(t, [a, b])]
         pairs = [p for p in pairs if p[1] and p[2]]
         bad = [i for i, x, y in pairs if x > y]
         self.add("DQ010", f"DQ010:{t}.{a}<={b}", t, self.weight("DQ010"), len(pairs), bad)
@@ -298,8 +393,10 @@ class Profiler:
             raise RuleError(f"freshness for {t} needs an integer max_age_days")
         dates = []
         for r in self.fetch(t, [c]):
-            m = re.match(r"(\d{4}-\d{2}-\d{2})(?:[ T]|$)", r[1]) if isinstance(r[1], str) else None
-            d = parse_date(m.group(1)) if m else None
+            d = parse_with(r[1], self.formats)
+            if d is None:  # an ISO date may carry a time
+                m = re.match(r"(\d{4}-\d{2}-\d{2})(?:[ T]|$)", r[1]) if isinstance(r[1], str) else None
+                d = parse_date(m.group(1)) if m else None
             if d:
                 dates.append(d)
         stale = not dates or (self.as_of - max(dates)).days > limit

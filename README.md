@@ -2,7 +2,7 @@
 
 [![ci](https://github.com/andrew-myers-collab/erp-data-quality-scorecard/actions/workflows/ci.yml/badge.svg)](https://github.com/andrew-myers-collab/erp-data-quality-scorecard/actions/workflows/ci.yml)
 
-ERP master and transaction data decay through duplicates, orphan rows, invalid codes, and empty fields, and nobody can say how bad it is. This tool profiles a SQLite database against a JSON rule file. It computes a weighted score from 0 to 100 per check, table, and dimension. It writes one self-contained HTML report and one JSON file. It uses Python 3 and the standard library only.
+ERP master and transaction data decay through duplicates, orphan rows, invalid codes, and empty fields, and nobody can say how bad it is. This tool profiles a SQLite database, or a folder of CSV files, against a JSON rule file. It computes a weighted score from 0 to 100 per check, table, and dimension. It writes one self-contained HTML report and one JSON file. It uses Python 3 and the standard library only.
 
 ## Quick start
 
@@ -18,7 +18,32 @@ python -m dq_scorecard profile --db sample_out/sample.db --rules sample_out/rule
 python -m unittest discover -s tests -t .
 ```
 
-Commands: `generate-sample`, `list-rules`, `profile`, `demo`. Exit codes: 0 ok, 1 overall score below `--fail-under`, 2 error (bad file, unknown table or column, bad regex).
+To draft a rule file from a database (after `demo` has written `demo_out/sample.db`):
+
+```
+python -m dq_scorecard suggest-rules --db demo_out/sample.db --out draft_rules.json
+```
+
+Commands: `generate-sample`, `list-rules`, `profile`, `suggest-rules`, `demo`. Exit codes: 0 ok, 1 overall score below `--fail-under`, 2 error (bad file, unknown table or column, bad regex, bad date format).
+
+### CSV folder input
+
+`profile --csv-dir DIR --rules FILE` replaces `--db`. Give exactly one of the two, or the tool exits 2. Each `DIR/*.csv` (not recursive) becomes a table named after the file stem. The tool loads the tables into an in-memory SQLite database and never writes to the CSV files.
+
+- The files must be UTF-8 with a header line. A file stem and every header name must match `^[A-Za-z_][A-Za-z0-9_]{0,63}$`, or the tool exits 2. A row with a wrong field count exits 2.
+- An empty field is NULL. A field that matches `^-?\d+$` is stored as INTEGER (text if it is too large for 64 bits). A field that matches `^-?\d+\.\d+$` is stored as REAL. All other fields are TEXT. Rules such as DQ011 see these storage classes.
+- A folder with no `.csv` file exits 2.
+
+### Draft rule file
+
+`suggest-rules --db FILE [--out rules.json]` reads a database and writes a draft rule file with sorted keys (to stdout without `--out`). It prints `DRAFT: review every rule before use` on stderr. The tool measures data against the rules. A person must check each draft rule. Blank text counts as empty.
+
+- `pk`: the first column (table order) with no empty value and all values unique. A name that ends in `_id` wins.
+- `required`: columns with no empty value. `optional`: columns with an empty rate above 0 and up to 50 percent.
+- `formats` with `@date`: text columns where 95 percent or more of the non-null values are `YYYY-MM-DD` dates.
+- `codes`: text columns with 2 to 12 distinct values in a table of 50 or more rows. Values seen in less than 1 percent of the rows are left out.
+- `relations`: a column `X_id` that has the name of the `pk` of another table. `expect_children` is false.
+- A table with no rows gets no rules. A table with rows but no rule is also left out.
 
 ## Sample output
 
@@ -66,6 +91,9 @@ The HTML report is one page. The header shows the overall score, the grade, and 
 | DQ010 | First date is later than second date. | Consistency | 2 |
 | DQ011 | Value storage class differs from the dominant class (`typeof()`). | Validity | 2 |
 | DQ012 | Newest date is older than `max_age_days` before the as-of date. | Timeliness | 1 |
+| DQ013 | Rows have similar, not equal, normalized keys (edit distance 1 to `max_distance`). Runs only with `similar_key`. | Uniqueness | 1 |
+
+`list-rules` shows the 12 base rules. `list-rules --all` also shows DQ013.
 
 Dimension names follow the DAMA UK 2013 paper "The Six Primary Dimensions for Data Quality Assessment". DQ004 removes the tokens inc, incorporated, llc, ltd, limited, corp, corporation, co, and company after it folds case and turns punctuation into spaces.
 
@@ -84,14 +112,17 @@ overall = (3*90 + 1*50 + 2*100) / (3 + 1 + 2) = 520 / 6 = 86.666...  ->  86.7  g
 All keys are optional except `tables`. A full example is the `rules.json` that `generate-sample` writes.
 
 - `as_of`: date `YYYY-MM-DD`. The `--as-of` option overrides it. With neither, the tool uses today.
-- `tables.<name>`: `pk`, `required`, `optional`, `text_columns`, `duplicate_key`, `codes`, `formats`, `ranges`, `mixed_types`, `freshness`.
+- `tables.<name>`: `pk`, `required`, `optional`, `text_columns`, `duplicate_key`, `similar_key`, `codes`, `formats`, `ranges`, `mixed_types`, `freshness`.
 - `codes`: a column maps to a list, or to `{"table": "...", "column": "..."}`.
 - `formats`: a column maps to a regex (`re.fullmatch` on the text of the value) or to `"@date"`.
 - `ranges`: a column maps to `{"min": n, "max": n}`. Text that is not a number is skipped (DQ011 covers it).
 - `freshness`: `{"column": "...", "max_age_days": n}`. A table with no valid date counts as stale.
 - `relations`: list of `{"child": "table.column", "parent": "table.column", "expect_children": bool}`. One entry gives DQ005 and, if `expect_children` is true, DQ006.
 - `date_order`: list of `{"table", "first", "second"}`.
+- `date_formats`: list of `datetime.strptime` formats, default `["%Y-%m-%d"]`. `@date`, DQ010, and DQ012 try the formats in list order, and the first match wins. A format must hold a year, a month, and a day. A bad format exits 2. The format `%Y-%m-%d` stays strict (two-digit month and day). DQ012 still accepts a time after an ISO date.
 - `weights`: rule ID to a positive integer, for example `{"DQ005": 5}`. Use the key `DQ001.optional` for optional columns.
+
+- `similar_key`: `{"columns": [...], "max_distance": 2}`. The tool normalizes each key as DQ004 does and joins the columns with one space. It groups keys by their first 3 characters. In a group, keys with a Levenshtein distance from 1 to `max_distance` join one cluster (a chain a-b, b-c is one cluster). Distance 0 belongs to DQ003 and DQ004. `f` = rows in clusters minus the number of clusters. `N` = rows with no NULL key column. A group of more than 2000 rows exits 2 and names the group prefix.
 
 Check keys have the form `<rule>:<table>.<columns joined by +>`. Relations use the child (`DQ005:orders.customer_id`). DQ006 uses the parent (`DQ006:items.item_id`). Date order uses `DQ010:orders.order_date<=ship_date`. A table without `pk` reports SQLite rowids as sample keys.
 
@@ -109,12 +140,13 @@ The tool never writes to the database. It opens it with SQLite read-only URI mod
 
 ## Limits
 
-- SQLite only. No other database engine.
-- No automatic rule discovery and no fixing of data.
-- No fuzzy duplicate search. DQ004 uses normalized keys only.
+- SQLite files and CSV folders only. No other database engine (they need drivers).
+- `suggest-rules` gives a draft only. It does not fix data.
+- Fuzzy duplicate search (DQ013) compares keys inside groups with the same first 3 characters. A typo in those characters is not found.
 - No trend history and no charts that need JavaScript.
 - The tool reads the rows of a checked table into memory. It suits extracts of up to a few million rows.
-- Dates must be `YYYY-MM-DD`. DQ012 also accepts a time after the date.
+- Date formats must hold a year, a month, and a day. The default is `YYYY-MM-DD`.
+- CSV input reads the files into memory. Column types follow the field text only.
 
 All data is synthetic.
 
